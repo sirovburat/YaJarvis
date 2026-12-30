@@ -40,6 +40,8 @@ const TV_RATIO: f32 = -11.0;
 /// Он ровный и в BNR слабеет меньше телевизора, поэтому по одному отношению уровней его не узнать.
 const NOISE_LEVEL: f32 = -72.0;
 const NOISE_MIN: usize = 5_000 / BLOCK_MS;
+/// Громкий голос рядом с колонкой: живые вызовы при телевизоре шли с −47…−58 дБ.
+const LOUD: f32 = -60.0;
 /// В речи за две секунды всегда есть паузы. Если их нет, это шум стал громче (отжим), и обычный уровень
 /// поднимаем сразу, не дожидаясь 30 с.
 const RISE: usize = 2_000 / BLOCK_MS;
@@ -170,6 +172,8 @@ pub(crate) struct Near {
     /// То же, пока колонка молчит: хватает и тихой фразы.
     ear: usize,
     pcm: VecDeque<i16>,
+    /// Необработанный микрофон: шёпот прошивка из остальных каналов вычищает как шум.
+    raw: VecDeque<i16>,
     last: Option<Instant>,
 }
 
@@ -201,6 +205,9 @@ fn db(energy: f32) -> f32 {
 impl Near {
     /// Кадры «vqe_0, BNR, сырой микрофон», как их присылает модуль рядом с Алисой.
     pub(crate) fn hear(&mut self, frames: &[[i16; 3]], now: Instant) {
+        self.raw.extend(frames.iter().map(|f| f[2]));
+        let extra = self.raw.len().saturating_sub(PCM_MAX);
+        self.raw.drain(..extra);
         for f in frames {
             self.part.0.push(f[0]);
             self.part.1.push(f[1]);
@@ -303,6 +310,12 @@ impl Near {
     /// Микрофон выключен или звук идёт с гарнитуры: BNR не храним.
     pub(crate) fn forget_pcm(&mut self) {
         self.pcm.clear();
+        self.raw.clear();
+    }
+
+    /// То же, что `take`, но с необработанного микрофона.
+    pub(crate) fn take_raw(&mut self, n: usize, now: Instant) -> Option<Vec<i16>> {
+        (n > 0 && self.online(now) && self.raw.len() >= n).then(|| self.raw.drain(..n).collect())
     }
 
     /// Рядом говорит телевизор (за последние 30 с набралось две секунды громкого, но далёкого звука)
@@ -364,6 +377,11 @@ impl Near {
             ratio if ratio < -10.0 => Some(false),
             _ => None,
         }
+    }
+
+    /// Имя прозвучало рядом и громко. Телевизор сбивает уверенность детектора и у такого голоса.
+    pub(crate) fn loud_name(&self, now: Instant) -> bool {
+        self.name(now) == Some(true) && self.loudest().is_some_and(|(v, _)| v >= LOUD)
     }
 
     /// Для журнала: что было слышно за последние 30 с, пока громче тишины. Только уровни.
@@ -573,10 +591,27 @@ pub(crate) mod tests {
         assert_eq!(near.name(now), Some(false));
         feed(&mut near, &mut now, 640, -58.0, -63.0);
         assert_eq!(near.name(now), Some(true));
+        assert!(near.loud_name(now));
         assert_eq!(near.name(now + Duration::from_secs(1)), None, "уровни устарели");
         feed(&mut near, &mut now, 2_000, -60.0, -69.0);
         assert_eq!(near.name(now), None);
+        feed(&mut near, &mut now, 2_000, -66.0, -69.0);
+        assert!(near.name(now) == Some(true) && !near.loud_name(now), "рядом, но тихо");
         assert!(near.around().contains("громкого"));
+    }
+
+    #[test]
+    fn the_raw_microphone_is_kept_in_step() {
+        let (mut near, now) = (Near::default(), Instant::now());
+        assert_eq!(near.take_raw(160, now), None);
+        near.hear(&[[1, 2, 3]; 512], now);
+        assert_eq!(near.take_raw(500, now), Some(vec![3; 500]));
+        assert_eq!(near.take_raw(160, now), None, "ещё не успел");
+        near.hear(&[[1, 2, 4]; 4_096], now);
+        assert_eq!(near.take_raw(PCM_MAX, now), Some(vec![4; PCM_MAX]), "отставание не копим");
+        near.hear(&[[1, 2, 4]; 512], now);
+        near.forget_pcm();
+        assert_eq!(near.take_raw(1, now), None);
     }
 
     #[test]

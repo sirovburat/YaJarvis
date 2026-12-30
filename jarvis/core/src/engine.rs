@@ -1144,6 +1144,9 @@ const TV_WAKE_SENSITIVITY: i64 = 8;
 /// (17 раз из 18, один раз не услышано).
 const NEAR_WAKE_SENSITIVITY: i64 = 8;
 const NEAR_TV_WAKE_SENSITIVITY: i64 = 10;
+/// Имя, сказанное рядом и громко, пока играет телевизор. Живые пропуски 30.12: 0,40 и 0,68. На записях
+/// всё, кроме имени, даёт не больше 0,32.
+const LOUD_NAME_PROB: f32 = 0.38;
 
 /// Близкому голосу верим с меньшей уверенностью, в том числе поверх ответа.
 fn near_tuning(tuning: Option<jarvis_dsp::WakeTuning>, usual: i64, close: Option<bool>, at_least: i64) -> Option<jarvis_dsp::WakeTuning> {
@@ -2418,6 +2421,10 @@ impl Engine {
                 // Шёпот издалека слышно только в усиленном микрофоне, и только в тихой комнате.
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
                 let mut far_paused = false;
+                // Основной канал с вычетом фона: иногда имя при телевизоре слышно только в нём.
+                let mut det_tv: Option<crate::wake::Detector> = None;
+                let mut det_tv_paused = false;
+                let mut loud_at: Option<Instant> = None;
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
@@ -2483,6 +2490,10 @@ impl Engine {
                         (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
                     };
                     // Канал BNR от Алисы для этого же кадра: в нём телевизор намного тише хозяина.
+                    let near_raw = {
+                        let mut near = crate::near::get();
+                        if mic_muted || e.mic.is_external_override() { None } else { near.take_raw(raw.len(), Instant::now()) }
+                    };
                     let near_pcm = {
                         let mut near = crate::near::get();
                         if mic_muted || e.mic.is_external_override() {
@@ -2595,7 +2606,6 @@ impl Engine {
                     };
                     // Под музыку колонки необработанный микрофон слышит в основном её.
                     let music = e.music_playing();
-                    let bare: Option<Vec<i16>> = multi.as_deref().filter(|_| !music).map(|m| m.iter().map(|f| f[2]).collect());
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
                     let whispers = e.store.whisper_reply();
@@ -2603,6 +2613,11 @@ impl Engine {
                         let near = crate::near::get();
                         near.online(Instant::now()) && near.tv()
                     };
+                    // Рядом с телевизором необработанный микрофон слышит в основном его.
+                    let bare: Option<Vec<i16>> = match multi.as_deref() {
+                        Some(multi) => Some(multi.iter().map(|f| f[2]).collect()),
+                        None => near_raw.filter(|_| !noisy),
+                    }.filter(|_| !music);
                     let faint = {
                         let mut ear = e.ear.lock().unwrap();
                         // Посреди разговора настройку не меняем: ответ мог уже начаться шёпотом.
@@ -2828,6 +2843,29 @@ impl Engine {
                     };
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
                     let mut hit = hit;
+                    // Голос рядом и громкий, а телевизор сбивает уверенность: порог для него ниже.
+                    if noisy && ready && enabled && !mic_muted {
+                        let det_tv = det_tv.get_or_insert_with(|| crate::wake::load_detector(&e.data, &e.store, training_enabled));
+                        if std::mem::take(&mut det_tv_paused) {
+                            det_tv.reset();
+                        }
+                        det_tv.feed_secondary(&raw, None, true);
+                        let second = bnr.as_ref().and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
+                        let prob = det.default_prob().max(second).max(det_tv.default_prob());
+                        let now = Instant::now();
+                        if hit.is_none() && prob >= LOUD_NAME_PROB && crate::near::get().loud_name(now)
+                            && loud_at.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+                        {
+                            log::info!("Джарвис: громкое имя рядом с телевизором (уверенность {prob:.2})");
+                            hit = det.default_hit(prob);
+                        }
+                        if hit.is_some() {
+                            loud_at = Some(now);
+                            det_tv.reset();
+                        }
+                    } else {
+                        det_tv_paused = true;
+                    }
                     if !whispers {
                         far = None;
                     }
@@ -2838,17 +2876,19 @@ impl Engine {
                         let raw_alsa = raw_alsa.unwrap_or(false);
                         let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second) } else { det.default_prob().max(second) };
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
-                        let prob = match multi.as_deref().filter(|_| quiet) {
-                            Some(m) => {
+                        // Прошивка глушит шёпот в основном канале, поэтому слушаем и необработанный микрофон.
+                        let prob = match bare.as_deref().filter(|_| quiet) {
+                            Some(bare) => {
                                 let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled), Default::default()));
                                 if std::mem::take(&mut far_paused) {
                                     det.reset();
                                 }
-                                det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
+                                det.feed_secondary(&lift.feed(bare.iter().copied()), None, true);
                                 crate::whisper::Name::sure(prob, det.default_prob())
                             }
                             None => {
-                                far_paused = true;
+                                // Кусок просто запоздал — детектор не сбрасываем.
+                                far_paused |= !quiet;
                                 prob
                             }
                         };
