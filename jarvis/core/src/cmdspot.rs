@@ -76,6 +76,7 @@ struct St {
     /// С какими порогами запущена (или запустится) программа и с каких пор хватило бы более строгих.
     ear: Ear,
     stricter_since: Option<Instant>,
+    started_at: Option<Instant>,
     /// Запущенный распознаватель ждёт три канала (основной, BNR, сырой), а не один.
     ch3: bool,
     /// Какую из моделей-кандидатов сейчас пробуем.
@@ -422,6 +423,9 @@ mod tests {
         assert_eq!(started(), ("0.55/0.55".into(), Ear::Music));
         spot.feed(&[0; 320], Ear::Keen);
         assert_eq!(started(), ("0.30/0.45".into(), Ear::Keen));
+        assert!(!spot.settled());
+        spot.st.lock().unwrap().started_at = Instant::now().checked_sub(Duration::from_secs(2));
+        assert!(spot.settled());
         for _ in 0..3 { spot.feed(&[0; 320], Ear::Factory); }
         spot.feed(&[0; 320], Ear::Keen);
         // Разговор продолжился: прежняя пауза уже не считается.
@@ -673,6 +677,13 @@ impl CmdSpotter {
         self.feed_multi(pcm, None);
     }
 
+    /// Уже слушает чутко и файлы своей модели прочитал: они у всех распознавателей команд в одной папке,
+    /// и второй, запущенный одновременно, остался бы без своих порогов.
+    pub fn settled(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.child.is_some() && st.ear == Ear::Keen && st.started_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1500))
+    }
+
     /// Пороги меняются только с перезапуском. Пока новая модель открывается, звук копится во входе программы.
     fn listen_as(&self, ear: Ear) {
         if !self.tune_stop {
@@ -805,6 +816,7 @@ impl CmdSpotter {
         let (tx, rx) = sync_channel::<Vec<i16>>(64);
         let pid = child.id();
         st.child = Some(pid);
+        st.started_at = Some(Instant::now());
         st.feed = Some(tx);
         st.ch3 = self.ch3;
         self.active.store(true, Ordering::Release);

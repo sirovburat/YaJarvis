@@ -929,6 +929,10 @@ pub struct Engine {
     wake_replies: wake_reply::WakeReplyManager,
     wake_reply_sequence: AtomicU64,
     cmds: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    /// Второй распознаватель «стоп»: слушает канал BNR. Рядом с телевизором слово слышно там, а в основном нет.
+    cmds_bnr: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    /// Какую команду уже выполнили: то же слово из другого канала — не повтор.
+    spotted: Mutex<Option<(String, Instant)>>,
     alice_wake: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     yandex_wake: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     /// Нейросетевой детектор человеческой речи из прошивки (spotter_models/vad, как у Алисы):
@@ -1960,7 +1964,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), cmds_bnr: Default::default(), spotted: Mutex::new(None), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), talk_stopped: Mutex::default(), alice_heard_stop: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -2241,11 +2245,23 @@ impl Engine {
             &self.data,
             Arc::new(move |p: String, conf: Option<f32>, ear| {
                 if let Some(e) = w.upgrade() {
+                    if e.spot_twice(&p, conf, ear) { return; }
                     e.on_command(&p, conf, ear);
                 }
             }),
         ) {
             let _ = self.cmds.set(c);
+        }
+        let w = Arc::downgrade(self);
+        if let Some(c) = crate::cmdspot::CmdSpotter::new(
+            &self.data,
+            Arc::new(move |p: String, conf: Option<f32>, ear| {
+                if let Some(e) = w.upgrade() {
+                    e.on_command_bnr(&p, conf, ear);
+                }
+            }),
+        ) {
+            let _ = self.cmds_bnr.set(c);
         }
         let alice_models = crate::cmdspot::activation_model_dirs_for("alisa");
         if !alice_models.is_empty() {
@@ -2460,6 +2476,7 @@ impl Engine {
                         if st.skip_plugin_audio(raw.received_at, e.saying.load(Ordering::Acquire)) {
                             drop(st);
                             if let Some(c) = e.cmds.get() { c.idle(); }
+                            if let Some(c) = e.cmds_bnr.get() { c.idle(); }
                             continue;
                         }
                         let holding = st.holding && st.live.is_none();
@@ -2725,10 +2742,19 @@ impl Engine {
                                 // С имени, а не с открытия разговора: иначе модель запускалась бы дважды подряд.
                                 let talking = busy || live.is_some() || e.saying.load(Ordering::Relaxed);
                                 if talking { e.note_answering(); }
-                                c.feed(&spot_pcm, Ear::now(talking, e.timers.is_ringing(), || e.music_playing()));
+                                let ear = Ear::now(talking, e.timers.is_ringing(), || e.music_playing());
+                                c.feed(&spot_pcm, ear);
+                                if let Some(second) = e.cmds_bnr.get() {
+                                    let bnr = multi.as_deref().map(|m| m.iter().map(|f| f[1]).collect::<Vec<_>>());
+                                    match bnr.as_deref().or(near_pcm.as_deref()) {
+                                        Some(pcm) if ear == Ear::Keen && !mic_muted && c.settled() => second.feed(pcm, ear),
+                                        _ => second.idle(),
+                                    }
+                                }
                             }
                         } else {
                             c.idle();
+                            if let Some(second) = e.cmds_bnr.get() { second.idle(); }
                         }
                     }
                     if e.reset_wake.swap(false, Ordering::Relaxed) {
@@ -3839,6 +3865,38 @@ impl Engine {
     }
 
     /// Короткие команды встроенного распознавателя без слова активации.
+    /// Слово подходит по уверенности, но его только что выполнили по другому каналу.
+    fn spot_twice(&self, phrase: &str, conf: Option<f32>, ear: Ear) -> bool {
+        let talking = self.talking() || self.player.playing() || self.saying.load(Ordering::Relaxed);
+        let ringing = self.timers.is_ringing();
+        let mut spotted = self.spotted.lock().unwrap();
+        if spotted.as_ref().is_some_and(|(p, at)| p == phrase && at.elapsed() < Duration::from_millis(1200)) {
+            return true;
+        }
+        if spot_stop_accepted(phrase, conf, ear, talking || ringing, ringing || self.answering(), self.music_playing()) {
+            *spotted = Some((phrase.into(), Instant::now()));
+        }
+        false
+    }
+
+    /// «Стоп» и «пауза» из канала BNR. Там же громче слышен и сам ответ: если в нём есть «стоп», не верим.
+    fn on_command_bnr(self: &Arc<Self>, phrase: &str, conf: Option<f32>, ear: Ear) {
+        let ringing = self.timers.is_ringing();
+        let talking = self.talking() || self.player.playing() || self.saying.load(Ordering::Relaxed);
+        if !(fastcmd::is_stop(phrase) || fastcmd::norm_text(phrase) == "пауза") || !(talking || ringing) {
+            return;
+        }
+        let live = self.st.lock().unwrap().live.clone();
+        if live.is_some_and(|live| says_stop(&live.dialog().spoken().1))
+            || !spot_stop_accepted(phrase, conf, ear, true, ringing || self.answering(), false)
+            || self.spot_twice(phrase, conf, ear)
+        {
+            return;
+        }
+        log::info!("команды: «{phrase}» расслышано в канале BNR ({:.2})", conf.unwrap_or(1.0));
+        self.on_command(phrase, conf, ear);
+    }
+
     fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>, ear: Ear) {
         if self.mic.is_muted() { return; }
         let prompt_plugin = {
@@ -12238,6 +12296,20 @@ end}"#).unwrap();
             let stopped = { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
             assert_eq!(stopped, stops, "{reply}: {heard}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_heard_in_both_channels_counts_once() {
+        use super::Ear;
+        let dir = std::env::temp_dir().join(format!("jarvis-spot-twice-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        // Колонка молчит: слабое «стоп» не подходит и второму каналу не мешает.
+        assert!(!engine.spot_twice("стоп", Some(0.31), Ear::Keen));
+        assert!(!engine.spot_twice("стоп", Some(0.80), Ear::Keen));
+        assert!(engine.spot_twice("стоп", Some(0.80), Ear::Keen));
+        assert!(!engine.spot_twice("пауза", Some(0.80), Ear::Keen));
         let _ = std::fs::remove_dir_all(dir);
     }
 
