@@ -2942,7 +2942,7 @@ impl Engine {
                         if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) {
                             let raw = std::mem::take(&mut far_best);
                             if whispered() || noisy && best >= 0.2 {
-                                log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога (в сыром микрофоне {raw:.2}; {})", e.ear.lock().unwrap().describe());
+                                log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога (в сыром микрофоне {raw:.2}; {}; {})", e.ear.lock().unwrap().describe(), crate::near::get().describe_name());
                             }
                         } else if hit.is_some() {
                             far_best = 0.0;
