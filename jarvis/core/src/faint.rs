@@ -83,9 +83,16 @@ pub struct Ear {
     /// Громкость комнаты за 3 с.
     room: VecDeque<f32>,
     quiet_room: bool,
+    /// Рядом телевизор или шум: он забивает звонкие звуки, и обычный голос не отличить от шёпота.
+    noisy: bool,
 }
 
 impl Ear {
+    /// `talk` — разговор идёт: телевизор с паузами до его конца считаем телевизором.
+    pub fn noise(&mut self, now: bool, talk: bool) {
+        self.noisy = now || talk && self.noisy;
+    }
+
     pub fn turn(&mut self, on: bool) {
         if self.off == on {
             *self = Self { off: !on, ..Self::default() };
@@ -118,6 +125,7 @@ impl Ear {
         }
         self.meter.feed(pcm);
         match self.meter.whispering(self.level.is_some()) {
+            Some(true) if self.noisy => self.level = None,
             // Среди шороха, воды и остатков своей музыки шёпот не отличить: посреди разговора верим ему
             // только в тихой комнате.
             Some(true) if self.level.is_none() && (self.aloud || music || !self.quiet_room()) => {}
@@ -146,7 +154,12 @@ impl Ear {
 
     /// Последним сказали имя, и сказали его шёпотом.
     pub fn whispered(&mut self) -> bool {
-        name(self.recent.make_contiguous()).whispering(false) == Some(true)
+        !self.noisy && name(self.recent.make_contiguous()).whispering(false) == Some(true)
+    }
+
+    /// Имя `name` сказали шёпотом, а не голосом сквозь телевизор.
+    pub fn hushed(&self, name: &Meter) -> bool {
+        !self.noisy && name.whispering(false) == Some(true)
     }
 
     /// Начинается разговор. Вернёт, как сказали имя; `by_word` — его действительно сказали.
@@ -160,7 +173,7 @@ impl Ear {
         self.level = None;
         self.aloud = false;
         let name = by_word.then(|| name(self.recent.make_contiguous()))?;
-        if name.whispering(false) == Some(true) {
+        if self.hushed(&name) {
             self.level = name.level();
         }
         Some(name)
@@ -322,6 +335,29 @@ mod tests {
             }
             assert_eq!(ear.level().is_some(), expected, "музыка {music}, имя шёпотом {name}");
         }
+    }
+
+    /// Живой случай с Лайт 2: музыка в телевизоре, обычный голос, звонких отрезков 19–28 %.
+    #[test]
+    fn a_tv_nearby_does_not_start_a_whisper() {
+        for (before, during, expected) in [(false, false, true), (true, true, false), (false, true, false), (true, false, false)] {
+            let mut ear = Ear::default();
+            ear.noise(before, false);
+            hear(&mut ear, &whisper(60.0), false, false);
+            assert_eq!(ear.whispered(), !before);
+            let name = ear.wake(true).unwrap();
+            assert_eq!(ear.hushed(&name), !before);
+            for c in whisper(60.0).chunks(320) {
+                ear.noise(during, true);
+                ear.hear(c, false, false, false, true);
+            }
+            assert_eq!(ear.level().is_some(), expected, "телевизор до разговора {before}, во время {during}");
+        }
+        let mut ear = Ear::default();
+        ear.noise(true, true);
+        ear.noise(false, false);
+        hear(&mut ear, &whisper(60.0), false, false);
+        assert!(ear.whispered(), "телевизор выключили");
     }
 
     #[test]

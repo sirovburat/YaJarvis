@@ -2599,12 +2599,17 @@ impl Engine {
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
                     let whispers = e.store.whisper_reply();
+                    let noisy = !e.mic.is_external_override() && {
+                        let near = crate::near::get();
+                        near.online(Instant::now()) && near.tv()
+                    };
                     let faint = {
                         let mut ear = e.ear.lock().unwrap();
                         // Посреди разговора настройку не меняем: ответ мог уже начаться шёпотом.
                         if live.is_none() && !holding {
                             ear.turn(whispers);
                         }
+                        ear.noise(noisy, live.is_some() || holding);
                         ear.hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some())
                     };
                     if near.is_some_and(|n| n.tv) != tv_noted {
@@ -4320,7 +4325,7 @@ impl Engine {
         }
         let name = self.ear.lock().unwrap().wake(by_word);
         if let Some(name) = name {
-            let whispered = name.whispering(false) == Some(true);
+            let whispered = self.ear.lock().unwrap().hushed(&name);
             log::info!("Джарвис: позвали {} ({})", if whispered { "шёпотом — отвечу так же" } else { "голосом" }, name.describe());
             let mut st = self.st.lock().unwrap();
             st.whispered = whispered;
