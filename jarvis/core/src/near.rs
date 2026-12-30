@@ -324,6 +324,13 @@ impl Near {
         self.noisy || self.far.iter().filter(|&&f| f).count() * BLOCK_MS >= 2_000
     }
 
+    /// Телевизор или шум звучит почти без пауз. Шёпот прошивка глушит в BNR, как далёкий звук, и по одному
+    /// `tv` несколько попыток позвать шёпотом сошли бы за телевизор. Живой телевизор давал 43–100 % времени.
+    pub(crate) fn steady_tv(&self) -> bool {
+        const ENOUGH: usize = 10_000 / BLOCK_MS;
+        self.tv() && 100 * self.heard.iter().filter(|h| h.0 > TV_LEVEL).count() >= 40 * self.heard.len().max(ENOUGH)
+    }
+
     /// Близкий голос сейчас или только что.
     pub(crate) fn open(&self) -> bool {
         if self.tv() { self.gate > 0 } else { self.hold > 0 }
@@ -598,6 +605,22 @@ pub(crate) mod tests {
         feed(&mut near, &mut now, 2_000, -66.0, -69.0);
         assert!(near.name(now) == Some(true) && !near.loud_name(now), "рядом, но тихо");
         assert!(near.around().contains("громкого"));
+    }
+
+    #[test]
+    fn a_few_whispers_are_not_a_tv() {
+        let (mut near, mut now) = (Near::default(), Instant::now());
+        feed(&mut near, &mut now, 10_000, -92.0, -95.0);
+        for _ in 0..5 {
+            feed(&mut near, &mut now, 1_000, -68.0, -88.0);
+            feed(&mut near, &mut now, 3_000, -92.0, -95.0);
+        }
+        assert!(near.tv() && !near.steady_tv(), "шёпот в BNR пропадает, как далёкий звук");
+        for _ in 0..8 {
+            feed(&mut near, &mut now, 2_000, -66.0, -80.0);
+            feed(&mut near, &mut now, 1_000, -80.0, -92.0);
+        }
+        assert!(near.steady_tv());
     }
 
     #[test]

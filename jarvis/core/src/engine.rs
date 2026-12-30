@@ -2421,6 +2421,7 @@ impl Engine {
                 // Шёпот издалека слышно только в усиленном микрофоне, и только в тихой комнате.
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
                 let mut far_paused = false;
+                let mut far_best = 0.0f32;
                 // Основной канал с вычетом фона: иногда имя при телевизоре слышно только в нём.
                 let mut det_tv: Option<crate::wake::Detector> = None;
                 let mut det_tv_paused = false;
@@ -2609,9 +2610,11 @@ impl Engine {
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
                     let whispers = e.store.whisper_reply();
-                    let noisy = !e.mic.is_external_override() && {
+                    // Для шёпота телевизор — только тот, что звучит почти без пауз: сам шёпот похож на далёкий звук.
+                    let (tv_now, noisy) = if e.mic.is_external_override() { (false, false) } else {
                         let near = crate::near::get();
-                        near.online(Instant::now()) && near.tv()
+                        let online = near.online(Instant::now());
+                        (online && near.tv(), online && near.steady_tv())
                     };
                     // Рядом с телевизором необработанный микрофон слышит в основном его.
                     let bare: Option<Vec<i16>> = match multi.as_deref() {
@@ -2844,7 +2847,7 @@ impl Engine {
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
                     let mut hit = hit;
                     // Голос рядом и громкий, а телевизор сбивает уверенность: порог для него ниже.
-                    if noisy && ready && enabled && !mic_muted {
+                    if tv_now && ready && enabled && !mic_muted {
                         let det_tv = det_tv.get_or_insert_with(|| crate::wake::load_detector(&e.data, &e.store, training_enabled));
                         if std::mem::take(&mut det_tv_paused) {
                             det_tv.reset();
@@ -2866,6 +2869,7 @@ impl Engine {
                     } else {
                         det_tv_paused = true;
                     }
+                    let mut hushed = false;
                     if !whispers {
                         far = None;
                     }
@@ -2884,6 +2888,7 @@ impl Engine {
                                     det.reset();
                                 }
                                 det.feed_secondary(&lift.feed(bare.iter().copied()), None, true);
+                                far_best = far_best.max(det.default_prob());
                                 crate::whisper::Name::sure(prob, det.default_prob())
                             }
                             None => {
@@ -2895,12 +2900,19 @@ impl Engine {
                         let whispered = || e.ear.lock().unwrap().whispered();
                         if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
                             hit = det.default_hit(prob);
+                            hushed = hit.is_some();
                         }
-                        if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
-                            log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
+                        if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) {
+                            let raw = std::mem::take(&mut far_best);
+                            if whispered() || noisy && best >= 0.2 {
+                                log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога (в сыром микрофоне {raw:.2}; {})", e.ear.lock().unwrap().describe());
+                            }
+                        } else if hit.is_some() {
+                            far_best = 0.0;
                         }
                     }
-                    if close == Some(false) && let Some(h) = hit.take() {
+                    // Шёпот в BNR пропадает так же, как телевизор: далёким его не считаем.
+                    if close == Some(false) && !hushed && let Some(h) = hit.take() {
                         log::info!("Джарвис: имя прозвучало из телевизора, молчу (уверенность {:.2}; {})", h.prob, crate::near::get().describe_name());
                     }
                     if live.is_none() {
@@ -3045,7 +3057,7 @@ impl Engine {
                     let vad = e.human_vad.get().is_some();
                     let own_scale = || voice_input::OwnVoice::scale(e.store.mic_gain_db(), crate::speakervol::speaker_level(), vad);
                     if let Some(live) = live {
-                        if let Some(whisper) = faint.whisper.filter(|_| near.is_none_or(|n| !n.tv)) {
+                        if let Some(whisper) = faint.whisper.filter(|_| !noisy) {
                             clean = whisper;
                         }
                         if !mic_muted && let Some(replay) = e.st.lock().unwrap().replay.as_mut() {

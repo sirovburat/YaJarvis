@@ -157,6 +157,11 @@ impl Ear {
         !self.noisy && name(self.recent.make_contiguous()).whispering(false) == Some(true)
     }
 
+    /// Для журнала: как звучала последняя попытка позвать.
+    pub fn describe(&mut self) -> String {
+        format!("{}{}", name(self.recent.make_contiguous()).describe(), if self.noisy { ", рядом телевизор или шум" } else { "" })
+    }
+
     /// Имя `name` сказали шёпотом, а не голосом сквозь телевизор.
     pub fn hushed(&self, name: &Meter) -> bool {
         !self.noisy && name.whispering(false) == Some(true)
