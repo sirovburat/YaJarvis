@@ -355,10 +355,39 @@ impl Near {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// Насколько близко только что прозвучало имя. У хозяина BNR тише vqe_0 на 2–8 дБ (45 включений),
+    /// у телевизора, который включал колонку сам, на 12–15 дБ. Между ними и без уровней — не знаем.
+    pub(crate) fn name(&self, now: Instant) -> Option<bool> {
+        let (v, b) = self.online(now).then(|| self.loudest())??;
+        match b - v {
+            ratio if ratio >= -8.5 && v > -72.0 => Some(true),
+            ratio if ratio < -10.0 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Для журнала: что было слышно за последние 30 с, пока громче тишины. Только уровни.
+    pub(crate) fn around(&self) -> String {
+        let loud: Vec<_> = self.heard.iter().filter(|h| h.0 > TV_LEVEL).collect();
+        let at = |levels: Vec<f32>| [0.1, 0.5, 0.9].map(|part| format!("{:.0}", quantile(levels.clone(), part).unwrap_or(-99.0))).join("/");
+        format!(
+            "громкого {} %, уровень {} дБ, BNR относительно него {} дБ, {}",
+            100 * loud.len() / self.heard.len().max(1),
+            at(loud.iter().map(|h| h.0).collect()),
+            at(loud.iter().map(|h| h.1 - h.0).collect()),
+            if self.tv() { "считаю телевизором или шумом" } else { "телевизора не замечаю" },
+        )
+    }
+
     /// Для журнала: что слышно поверх ответа.
     pub(crate) fn describe(&self) -> String {
         let (v, b) = self.window(self.blocks.len(), FAST);
         format!("{v:.0} дБ, BNR {:+.0} дБ, порог {:.0} дБ{}", b - v, self.limits.barge, if self.tv() { ", телевизор или шум" } else { "" })
+    }
+
+    /// Для журнала: уровни там, где прозвучало имя.
+    pub(crate) fn describe_name(&self) -> String {
+        self.loudest().map_or_else(|| "близкого звука не было".into(), |(v, b)| format!("имя {v:.0} дБ, BNR {:+.0} дБ", b - v))
     }
 
     /// Слово активации точно сказал хозяин: по нему видно, откуда и как громко он говорит.
@@ -372,6 +401,7 @@ impl Near {
             self.limits.early = (v - 10.0).clamp(-60.0, -50.0);
             self.limits.ratio = (b - v - 4.0).clamp(-13.0, -10.0);
             log::info!("голос хозяина: {v:.0} дБ, BNR {:+.0} дБ{}", b - v, if self.tv() { ", рядом телевизор или шум" } else { "" });
+            log::info!("звук вокруг: {}", self.around());
         }
     }
 }
@@ -536,6 +566,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_name_from_the_tv_is_told_from_the_owner() {
+        let (mut near, mut now) = (Near::default(), Instant::now());
+        assert_eq!(near.name(now), None);
+        feed(&mut near, &mut now, 3_000, -60.0, -74.0);
+        assert_eq!(near.name(now), Some(false));
+        feed(&mut near, &mut now, 640, -58.0, -63.0);
+        assert_eq!(near.name(now), Some(true));
+        assert_eq!(near.name(now + Duration::from_secs(1)), None, "уровни устарели");
+        feed(&mut near, &mut now, 2_000, -60.0, -69.0);
+        assert_eq!(near.name(now), None);
+        assert!(near.around().contains("громкого"));
+    }
+
+    #[test]
     fn stale_or_broken_levels_are_not_used() {
         let (mut near, mut now) = (Near::default(), Instant::now());
         assert!(!near.online(now));
@@ -545,6 +589,38 @@ pub(crate) mod tests {
         now += Duration::from_secs(2);
         near.push(energy(-94.0), energy(-95.0), &[], &[], now);
         assert!(!near.tv(), "после обрыва старые уровни не считаются");
+    }
+
+    /// Имя на тех же записях: уверенность детектора в обоих каналах и уровни в этот момент.
+    #[test]
+    fn wake_replay() {
+        use jarvis_dsp::Wake;
+        let Some(files) = std::env::var("WAKE_REC").ok().filter(|f| !f.is_empty()) else { return };
+        for file in files.split(',') {
+            let bytes = std::fs::read(file).unwrap();
+            let load = || jarvis_dsp::kws::Kws::load(&crate::wake_profiles::BUILTIN_JARVIS, Box::new(|| 1)).unwrap();
+            let (mut near, start, mut main, mut clean) = (Near::default(), Instant::now(), load(), load());
+            clean.set_noise_reduction(true);
+            let mut best: Option<(usize, f32, f32, f32, f32, bool)> = None;
+            for (i, c) in bytes.chunks_exact(8 + 2048).enumerate() {
+                let pcm: Vec<i16> = c[8..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                let (bnr, vqe) = pcm.split_at(512);
+                let frames: Vec<_> = vqe.iter().zip(bnr).map(|(&v, &b)| [v, b, 0]).collect();
+                near.hear(&frames, start + Duration::from_millis((i * BLOCK_MS) as u64));
+                main.feed(vqe);
+                clean.feed(bnr);
+                let (m, b) = (main.last_prob(), clean.last_prob());
+                if m.max(b) >= 0.3 && best.is_none_or(|x| m.max(b) > x.1.max(x.2)) {
+                    let (v, n) = near.loudest().unwrap_or((-99.0, -199.0));
+                    best = Some((i, m, b, v, n - v, near.tv()));
+                }
+                if let Some((at, m, b, v, r, tv)) = best.filter(|x| i > x.0 + 30) {
+                    println!("WAKE {file} {:.1} {m:.2} {b:.2} {v:.0} {r:+.0} {}", (at * BLOCK_MS) as f32 / 1000.0, if tv { "tv" } else { "-" });
+                    best = None;
+                }
+            }
+            println!("WAKE {file} end");
+        }
     }
 
     /// Проверка на записях с колонки: NEAR_REC=<файл блоков: два уровня f32, BNR и vqe_0 по 512 отсчётов s16> cargo test near_replay -- --nocapture

@@ -320,6 +320,17 @@ fn firmware_name_right_after_jarvis_is_the_same_word() {
 }
 
 #[test]
+fn a_close_name_needs_less_certainty_and_a_far_one_does_not() {
+    let reply = Some(jarvis_dsp::WakeTuning { sensitivity: 6, min_prob: WAKE_INTERRUPT_MIN_PROB });
+    let of = |t: Option<jarvis_dsp::WakeTuning>| t.map(|t| (t.sensitivity, t.min_prob));
+    assert_eq!(of(near_tuning(None, 6, Some(true), NEAR_WAKE_SENSITIVITY)), Some((8, 0.0)));
+    assert_eq!(of(near_tuning(reply, 6, Some(true), NEAR_TV_WAKE_SENSITIVITY)), Some((10, 0.0)));
+    assert_eq!(of(near_tuning(None, 9, Some(true), NEAR_WAKE_SENSITIVITY)), Some((9, 0.0)), "чувствительность хозяина не снижаем");
+    assert_eq!(of(near_tuning(reply, 6, Some(false), NEAR_WAKE_SENSITIVITY)), of(reply));
+    assert_eq!(of(near_tuning(None, 6, None, NEAR_WAKE_SENSITIVITY)), None);
+}
+
+#[test]
 fn separate_wake_words_leave_a_listening_dot() {
     assert!(switch_wake(Some("dot"), "normal", false, true, false, 0.71));
     assert!(!switch_wake(Some("dot"), "dot", false, false, false, 0.99));
@@ -1128,6 +1139,19 @@ impl NearNow {
 /// Чувствительность к слову в BNR, пока рядом говорит телевизор: порог 0,70 вместо обычных 0,85.
 /// На записях телевизора в этом канале с вычетом фона пики не выше 0,52.
 const TV_WAKE_SENSITIVITY: i64 = 8;
+/// То же, когда по уровням видно, что имя прозвучало рядом: телевизор такого отношения каналов не даёт.
+/// На 19 минутах записей с телевизором чужих пиков выше 0,35 нет, а имя хозяина в BNR — от 0,74
+/// (17 раз из 18, один раз не услышано).
+const NEAR_WAKE_SENSITIVITY: i64 = 8;
+const NEAR_TV_WAKE_SENSITIVITY: i64 = 10;
+
+/// Близкому голосу верим с меньшей уверенностью, в том числе поверх ответа.
+fn near_tuning(tuning: Option<jarvis_dsp::WakeTuning>, usual: i64, close: Option<bool>, at_least: i64) -> Option<jarvis_dsp::WakeTuning> {
+    if close != Some(true) {
+        return tuning;
+    }
+    Some(jarvis_dsp::WakeTuning { sensitivity: tuning.map_or(usual, |t| t.sensitivity).max(at_least), min_prob: 0.0 })
+}
 
 /// Только для журнала: слово при телевизоре было похоже, но до порога далеко.
 #[derive(Default)]
@@ -2381,6 +2405,7 @@ impl Engine {
                 let mut tv_held = HeldVoice::default();
                 let mut tv_noted = false;
                 let mut tv_wake = TvWakeTrace::default();
+                let mut levels_at: Option<Instant> = None;
                 let mut near_since: Option<Instant> = None;
                 let mut faint_noted: Option<Instant> = None;
                 let mut doubt_until: Option<Instant> = None;
@@ -2731,7 +2756,9 @@ impl Engine {
                             // детектора до того, как слово сможет перебить ответ.
                             min_prob: if live.is_some() && e.player.playing() && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
-                    let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, tuning) } else { None };
+                    let close = if e.mic.is_external_override() { None } else { crate::near::get().name(Instant::now()) };
+                    let main_tuning = near_tuning(tuning, e.store.wake_sensitivity(), close, NEAR_WAKE_SENSITIVITY);
+                    let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, main_tuning) } else { None };
                     if !reported_input && ready && enabled && !mic_muted
                         && raw.windows(2).any(|p| p[0] != p[1])
                     {
@@ -2739,7 +2766,9 @@ impl Engine {
                         log::info!("слово активации: распознаватель получает сигнал микрофона");
                     }
                     // Второй канал VQE или усиленный резервный ALSA — только пока ждём слово.
-                    let bnr = (bnr_wake && ready && enabled && !mic_muted && live.is_none() && !busy).then(|| match multi.as_deref() {
+                    // В разговоре с Gemini при телевизоре — тоже: в основном канале имя в нём тонет.
+                    let bnr = (bnr_wake && ready && enabled && !mic_muted
+                        && (live.is_none() && !busy || live.is_some() && near.is_some_and(|n| n.tv))).then(|| match multi.as_deref() {
                         Some(multi) => {
                             let mut pcm: Vec<i16> = multi.iter().map(|f| f[1]).collect();
                             jarvis_dsp::audio::gain_pcm(&mut pcm, e.store.mic_gain_db());
@@ -2759,6 +2788,7 @@ impl Engine {
                         } else {
                             tuning
                         };
+                        let tuning = near_tuning(tuning, e.store.wake_sensitivity(), close, if tv_near { NEAR_TV_WAKE_SENSITIVITY } else { NEAR_WAKE_SENSITIVITY });
                         // Остаток телевизора в BNR ровный: вычитаем его по полосам, как у прямого захвата.
                         det_bnr.feed_secondary(pcm, tuning, alice_bnr || raw_alsa.unwrap_or(false))
                     });
@@ -2776,6 +2806,10 @@ impl Engine {
                             det.near_wake(), near_bnr,
                         ) {
                             e.listener.record_peak(peak);
+                            if close.is_some() {
+                                let near = crate::near::get();
+                                log::info!("звук вокруг: {}; {}", near.around(), near.describe_name());
+                            }
                         }
                     } else {
                         wake_trace = crate::wake::WakeTrace::default();
@@ -2820,6 +2854,15 @@ impl Engine {
                         if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
                             log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
                         }
+                    }
+                    if close == Some(false) && let Some(h) = hit.take() {
+                        log::info!("Джарвис: имя прозвучало из телевизора, молчу (уверенность {:.2}; {})", h.prob, crate::near::get().describe_name());
+                    }
+                    if live.is_none() {
+                        levels_at = None;
+                    } else if near.is_some() && levels_at.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(10) {
+                        levels_at = Some(Instant::now());
+                        log::info!("звук вокруг: {}", crate::near::get().around());
                     }
                     if hit.is_some() {
                         e.st.lock().unwrap().own_word_at = Some(Instant::now());
@@ -3131,7 +3174,8 @@ impl Engine {
                             };
                             let target_id = h.profile_id.clone().unwrap_or_else(|| e.store.with(|s| s.active.clone()));
                             let target_id = e.st.lock().unwrap().same_dialog(target_id);
-                            let wake_prob = h.prob;
+                            // Близкий голос подтвердили уровни каналов: это не эхо ответа.
+                            let wake_prob = if close == Some(true) { h.prob.max(WAKE_INTERRUPT_MIN_PROB) } else { h.prob };
                             if e.keeps_talking(current_id.as_deref(), &target_id, &h.phrase) {
                                 det.reset();
                             } else if switch_wake(current_id.as_deref(), &target_id, live.dialog().followups_blocked(),
