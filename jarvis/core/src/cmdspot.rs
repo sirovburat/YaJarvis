@@ -404,6 +404,14 @@ mod tests {
     /// Программа получает пороги при запуске. Чуткие нужны сразу, строгие подождут: вдруг разговор продолжится.
     #[cfg(unix)]
     #[test]
+    fn only_unheard_sound_is_given_after_a_break() {
+        use super::missed_samples;
+        assert_eq!(missed_samples(Duration::from_millis(40), 19_200), 0);
+        assert_eq!(missed_samples(Duration::from_millis(500), 19_200), 8_000);
+        assert_eq!(missed_samples(Duration::from_secs(60), 19_200), 19_200);
+    }
+
+    #[test]
     fn thresholds_follow_what_is_happening() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("jarvis-ear-spot-{}", crate::settings::rand_hex(6)));
@@ -476,6 +484,11 @@ pub struct CmdSpotter {
 /// Новый spotcmd понимает JARVIS_SPOT_CH3; старый (с прежней установки) — только моно.
 fn spotcmd_knows_ch3(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|bin| bin.windows(15).any(|w| w == b"JARVIS_SPOT_CH3"))
+}
+
+/// Сколько последних отсчётов звука распознаватель пропустил. Паузы между кадрами — не перерыв.
+fn missed_samples(gap: Duration, have: usize) -> usize {
+    if gap < Duration::from_millis(300) { 0 } else { have.min(gap.as_millis() as usize * 16) }
 }
 
 /// Кадр для распознавателя: моно или три чередующихся канала. Нет трёх каналов — основной во все.
@@ -677,11 +690,22 @@ impl CmdSpotter {
         self.feed_multi(pcm, None);
     }
 
+    /// То же, что `feed`, но после перерыва сначала отдаём и звук перед ним (`back`): «стоп» сразу за именем
+    /// начинается раньше, чем имя узнали. То, что распознаватель уже слышал, не повторяем.
+    pub fn feed_after(&self, back: &[i16], pcm: &[i16], ear: Ear) {
+        self.listen_as(ear);
+        let missed = self.st.lock().unwrap().last_on.map_or(back.len(), |at| missed_samples(at.elapsed(), back.len()));
+        if missed == 0 {
+            return self.feed_multi(pcm, None);
+        }
+        self.feed_multi(&[&back[back.len() - missed..], pcm].concat(), None);
+    }
+
     /// Уже слушает чутко и файлы своей модели прочитал: они у всех распознавателей команд в одной папке,
     /// и второй, запущенный одновременно, остался бы без своих порогов.
     pub fn settled(&self) -> bool {
         let st = self.st.lock().unwrap();
-        st.child.is_some() && st.ear == Ear::Keen && st.started_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1500))
+        st.child.is_some() && st.ear == Ear::Keen && st.started_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1000))
     }
 
     /// Пороги меняются только с перезапуском. Пока новая модель открывается, звук копится во входе программы.

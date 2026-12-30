@@ -2438,6 +2438,7 @@ impl Engine {
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
                 let mut far_paused = false;
                 let mut far_best = 0.0f32;
+                let (mut spot_back, mut spot_back_bnr) = (VecDeque::<i16>::new(), VecDeque::<i16>::new());
                 // Основной канал с вычетом фона: иногда имя при телевизоре слышно только в нём.
                 let mut det_tv: Option<crate::wake::Detector> = None;
                 let mut det_tv_paused = false;
@@ -2715,6 +2716,7 @@ impl Engine {
                             }
                         }
                     }
+                    let spot_bnr: Option<Vec<i16>> = multi.as_deref().map(|m| m.iter().map(|f| f[1]).collect()).or_else(|| near_pcm.clone());
                     if let Some(c) = e.cmds.get() {
                         let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
                         if busy
@@ -2730,9 +2732,11 @@ impl Engine {
                         {
                             let in_dialog = (live.is_some() || holding) && !mic_muted;
                             let quiet_music = !busy && live.is_none() && e.music_playing();
+                            // Рядом с телевизором в `clean` вместо короткого слова тишина: «стоп» кончается раньше,
+                            // чем голос признают близким. Модели такой звук ни к чему, а команде нужен весь.
                             let spot_pcm = cmd_spot_input(
                                 &raw,
-                                &clean,
+                                if near.is_some_and(|n| n.tv) { &raw } else { &clean },
                                 in_dialog,
                                 e.store.mic_gain_db(),
                                 quiet_music,
@@ -2743,11 +2747,10 @@ impl Engine {
                                 let talking = busy || live.is_some() || e.saying.load(Ordering::Relaxed);
                                 if talking { e.note_answering(); }
                                 let ear = Ear::now(talking, e.timers.is_ringing(), || e.music_playing());
-                                c.feed(&spot_pcm, ear);
+                                c.feed_after(spot_back.make_contiguous(), &spot_pcm, ear);
                                 if let Some(second) = e.cmds_bnr.get() {
-                                    let bnr = multi.as_deref().map(|m| m.iter().map(|f| f[1]).collect::<Vec<_>>());
-                                    match bnr.as_deref().or(near_pcm.as_deref()) {
-                                        Some(pcm) if ear == Ear::Keen && !mic_muted && c.settled() => second.feed(pcm, ear),
+                                    match spot_bnr.as_deref() {
+                                        Some(pcm) if ear == Ear::Keen && !mic_muted && c.settled() => second.feed_after(spot_back_bnr.make_contiguous(), pcm, ear),
                                         _ => second.idle(),
                                     }
                                 }
@@ -2755,6 +2758,14 @@ impl Engine {
                         } else {
                             c.idle();
                             if let Some(second) = e.cmds_bnr.get() { second.idle(); }
+                        }
+                        if mic_muted {
+                            spot_back.clear();
+                            spot_back_bnr.clear();
+                        } else {
+                            keep_last(&mut spot_back, &raw, RATE * 6 / 5);
+                            // Второй распознаватель запускается на секунду позже первого.
+                            keep_last(&mut spot_back_bnr, spot_bnr.as_deref().unwrap_or_default(), RATE * 11 / 5);
                         }
                     }
                     if e.reset_wake.swap(false, Ordering::Relaxed) {
@@ -3873,7 +3884,8 @@ impl Engine {
         if spotted.as_ref().is_some_and(|(p, at)| p == phrase && at.elapsed() < Duration::from_millis(1200)) {
             return true;
         }
-        if spot_stop_accepted(phrase, conf, ear, talking || ringing, ringing || self.answering() || near_voice(), self.music_playing()) {
+        if !(talking && !ringing && ear == Ear::Keen && said_by_tv())
+            && spot_stop_accepted(phrase, conf, ear, talking || ringing, ringing || self.answering() || near_voice(), self.music_playing()) {
             *spotted = Some((phrase.into(), Instant::now()));
         }
         false
@@ -3888,6 +3900,7 @@ impl Engine {
         }
         let live = self.st.lock().unwrap().live.clone();
         if live.is_some_and(|live| says_stop(&live.dialog().spoken().1))
+            || !ringing && said_by_tv()
             || !spot_stop_accepted(phrase, conf, ear, true, ringing || self.answering() || near_voice(), false)
             || self.spot_twice(phrase, conf, ear)
         {
@@ -3928,6 +3941,11 @@ impl Engine {
         };
         // Вне разговора голос колонки — это озвучка: напоминание, объявление, сводка.
         let answering = timer_ringing || self.answering() || (!talking && active_talk) || near_voice();
+        let from_tv = active_talk && !timer_ringing && ear == Ear::Keen && said_by_tv();
+        if from_tv {
+            log::info!("команды: «{phrase}» прозвучало из телевизора ({:.2}; {})", conf.unwrap_or(1.0), crate::near::get().describe_name());
+            return;
+        }
         if maybe_echo || !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, answering, music_playing) {
             if let Some(c) = conf {
                 log::info!(
@@ -9025,6 +9043,18 @@ fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, a
         _ => return true,
     };
     c >= min
+}
+
+/// Оставить последние `most` отсчётов.
+fn keep_last(kept: &mut VecDeque<i16>, pcm: &[i16], most: usize) {
+    kept.extend(pcm);
+    kept.drain(..kept.len().saturating_sub(most));
+}
+
+/// Слово только что сказал телевизор, а не человек рядом.
+fn said_by_tv() -> bool {
+    let near = crate::near::get();
+    near.tv() && near.name(Instant::now()) == Some(false)
 }
 
 /// Только что рядом говорил человек. Слабое «стоп» тогда не из случайного шума: живой пропуск 0,30, пока
