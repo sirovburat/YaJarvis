@@ -1465,6 +1465,8 @@ impl Tools {
             let Some(ctx) = ctx else {
                 return "Завершение разговора доступно только во время голосового диалога.".into();
             };
+            // Модель сама решила, что «ладно» — это «хватит».
+            let wants_quiet = |text: &str| fastcmd::has_user_stop_intent(text) || fastcmd::is_wrap_up(text);
             const DENIED: &str = "Отказ: в последней реплике пользователя нет просьбы остановиться или завершить разговор. Завершать разговор по своей инициативе запрещено — продолжай отвечать пользователю.";
             let mut snap = (ctx.user_turn)();
             if !snap.user_finalized && !snap.turn_complete {
@@ -1478,7 +1480,7 @@ impl Tools {
                     }
                 }
                 if !snap.text.is_empty()
-                    && !fastcmd::has_user_stop_intent(&snap.text)
+                    && !wants_quiet(&snap.text)
                     && !fastcmd::has_stop_negation(&snap.text)
                     && snap.since_last_user_chunk < Duration::from_millis(200)
                 {
@@ -1488,7 +1490,7 @@ impl Tools {
             }
             // Явное «заткнись / завали ебало» в последней реплике — останавливаемся, даже если
             // Gemini уже отметил ход завершённым (он делает это раньше вызова инструмента).
-            let explicit_stop = fastcmd::has_user_stop_intent(&snap.text);
+            let explicit_stop = wants_quiet(&snap.text);
             if snap.user_turns == 0
                 || snap.text.is_empty()
                 || (snap.turn_complete && !explicit_stop)
@@ -1504,7 +1506,7 @@ impl Tools {
                 );
                 return DENIED.into();
             }
-            let approved = if fastcmd::has_user_stop_intent(&snap.text) {
+            let approved = if wants_quiet(&snap.text) {
                 true
             } else if self
                 .last_stop_denied
@@ -2502,7 +2504,7 @@ mod tests {
         assert!(stop_fired.load(Ordering::SeqCst));
 
         // 10. Explicit "стоп" / "Stop. Stop." with turn_complete=true approved with 0 extra Layer-2 calls.
-        for (turn_id, phrase) in [(13, "Lisa. Stop. Stop."), (14, "случайно позвал, стоп")] {
+        for (turn_id, phrase) in [(13, "Lisa. Stop. Stop."), (14, "случайно позвал, стоп"), (16, "Ладно, всё."), (17, "Ладно.")] {
             stop_requested.store(false, Ordering::SeqCst);
             stop_fired.store(false, Ordering::SeqCst);
             let mut snap = mk_snap(turn_id, phrase);

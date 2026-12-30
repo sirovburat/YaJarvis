@@ -124,7 +124,11 @@ enum GeminiAudio {
     #[default]
     Idle,
     Streaming,
+    /// Весь ответ уже пришёл (`generationComplete`), но колонка может ещё его проигрывать.
+    Generated,
     Discarding,
+    /// Ответ перебит и старого звука больше не будет: следующий звук — уже новый ответ.
+    Stopped,
 }
 
 pub struct Voice {
@@ -140,6 +144,10 @@ pub struct Voice {
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
     gemini_audio: Mutex<GeminiAudio>,
+    /// Только для журнала: ждём, расслышит ли сервер фразу после перебивания.
+    barged: AtomicBool,
+    /// Когда поверх ответа послышался голос, в котором мы не уверены.
+    suspected: Mutex<Option<std::time::Instant>>,
     last_failure: Mutex<Option<VoiceFailure>>,
     mic_level: Mutex<MicLevel>,
     prompt_access: Option<PromptAccess>,
@@ -147,6 +155,8 @@ pub struct Voice {
 
 /// Предел усиления тихого голоса для Gemini: выше поднимается уже шум комнаты.
 const GEMINI_MIC_GAIN: f32 = 10.0;
+/// Когда близкий голос отличаем от телевизора и остатка ответа, можно поднять голос издалека до полной мерки.
+const GEMINI_NEAR_GAIN: f32 = 20.0;
 /// То же, пока звучит ответ и новая фраза не подтверждена: остаток эха не должен её начать.
 pub(crate) const GEMINI_GAIN_OVER_REPLY: f32 = 2.0;
 
@@ -315,6 +325,8 @@ impl Voice {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            barged: AtomicBool::new(false),
+            suspected: Mutex::default(),
             last_failure: Mutex::new(None),
             mic_level: Default::default(),
             prompt_access,
@@ -1166,6 +1178,10 @@ impl Voice {
                     }
                     if let Some(content) = event.get("serverContent") {
                         if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
+                            self.heard_over_reply(text);
+                            if !text.trim().is_empty() && self.barged.swap(false, Ordering::SeqCst) {
+                                log::info!("gemini: фраза после перебивания расслышана");
+                            }
                             self.dialog.on_user(text);
                         }
                         if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
@@ -1194,6 +1210,9 @@ impl Voice {
                                 self.audio(data).await?;
                                 speaking = true;
                             }
+                        }
+                        if content["generationComplete"].as_bool() == Some(true) {
+                            self.gemini_generated();
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
                             gemini_turn_interrupted |= self.finish_gemini_audio();
@@ -1294,7 +1313,8 @@ impl Voice {
                         let can_delegate = dialog.can_delegate();
                         let turn = dialog.user_turn_snapshot();
                         let turn_id = turn.turn_id;
-                        let mark_call = declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
+                        let done = dialog.just_answered();
+                        let mark_call = declared && !done && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
                         if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
@@ -1325,7 +1345,9 @@ impl Voice {
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
                             let mut missing_vacuum_request = false;
-                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
+                            let local = if done {
+                                true
+                            } else if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
                                 let mut turn = dialog.user_turn_snapshot();
                                 for _ in 0..32 {
                                     if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
@@ -1391,8 +1413,38 @@ impl Voice {
         }
     }
 
+    /// Модель расслышала фразу, пока звучал ответ: сомнительный голос оказался настоящим.
+    fn heard_over_reply(&self, text: &str) {
+        // Раньше 300 мс расшифровка могла прийти только от прошлой фразы.
+        let real = !text.trim().is_empty()
+            && self.suspected.lock().unwrap()
+                .is_some_and(|at| (Duration::from_millis(300)..Duration::from_secs(5)).contains(&at.elapsed()));
+        if real {
+            log::info!("gemini: слова поверх ответа расслышаны, ответ остановлен");
+            self.speech_onset();
+        }
+    }
+
     fn finish_gemini_audio(&self) -> bool {
-        std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
+        matches!(
+            std::mem::take(&mut *self.gemini_audio.lock().unwrap()),
+            GeminiAudio::Discarding | GeminiAudio::Stopped
+        )
+    }
+
+    /// Сервер ждёт конца проигрывания и `turnComplete` присылает с задержкой, а о перебивании
+    /// готового ответа может не сообщить. Выбрасывать звук дольше `generationComplete` нельзя:
+    /// пропал бы ответ на новый вопрос.
+    fn gemini_generated(&self) {
+        let mut state = self.gemini_audio.lock().unwrap();
+        match *state {
+            GeminiAudio::Streaming => *state = GeminiAudio::Generated,
+            GeminiAudio::Discarding => {
+                *state = GeminiAudio::Stopped;
+                log::info!("gemini: перебитый ответ пришёл целиком, дальше новый");
+            }
+            _ => {}
+        }
     }
 
     async fn audio(&self, data: &str) -> Result<(), String> {
@@ -1932,6 +1984,8 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            barged: AtomicBool::new(false),
+            suspected: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: Some(access),
@@ -2103,6 +2157,8 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            barged: AtomicBool::new(false),
+            suspected: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: None,
@@ -2130,6 +2186,52 @@ mod tests {
         voice.audio(&B64.encode([3, 0])).await.unwrap();
         assert_eq!(out.try_recv().unwrap(), [3]);
         assert!(!voice.dialog.muted());
+    }
+
+    #[tokio::test]
+    async fn gemini_reply_to_a_barge_in_is_not_lost_when_turn_complete_is_late() {
+        for onset_first in [true, false] {
+            let voice = test_voice("gemini");
+            let out = voice.take_audio().unwrap();
+            voice.dialog.on_user("Вопрос");
+            voice.dialog.on_bot("Ответ");
+            voice.audio(&B64.encode([1, 0])).await.unwrap();
+            if onset_first {
+                voice.speech_onset();
+                voice.audio(&B64.encode([2, 0])).await.unwrap();
+                voice.gemini_generated();
+            } else {
+                voice.gemini_generated();
+                voice.speech_onset();
+            }
+            assert!(voice.interrupted(), "buffered reply must stop");
+            assert_eq!(out.try_iter().collect::<Vec<_>>(), [[1]]);
+            // `interrupted` и `turnComplete` старого хода ещё не пришли, а новый ответ уже идёт.
+            voice.audio(&B64.encode([3, 0])).await.unwrap();
+            assert_eq!(out.try_recv().unwrap(), [3], "new reply was thrown away");
+        }
+        let voice = test_voice("gemini");
+        voice.speech_onset();
+        assert!(!voice.interrupted(), "nothing to stop before the first sound");
+    }
+
+    #[tokio::test]
+    async fn doubtful_voice_stops_the_reply_only_after_the_model_hears_it() {
+        let voice = test_voice("gemini");
+        let _out = voice.take_audio().unwrap();
+        voice.audio(&B64.encode(vec![1; 2400])).await.unwrap();
+        voice.heard_over_reply("старая фраза");
+        assert!(!voice.interrupted(), "голоса поверх ответа не было");
+        voice.maybe_speech();
+        voice.heard_over_reply("хвост прошлой фразы");
+        assert!(!voice.interrupted(), "слишком рано для новой фразы");
+        *voice.suspected.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_millis(400));
+        voice.heard_over_reply("  ");
+        assert!(!voice.interrupted());
+        voice.heard_over_reply("подожди");
+        assert!(voice.interrupted());
+        voice.heard_over_reply("подожди");
+        assert!(!voice.interrupted(), "второй раз не срабатывает");
     }
 
     #[tokio::test]
@@ -2389,7 +2491,10 @@ impl Session for Voice {
             return;
         }
         let gain = match self.id.as_str() {
-            "gemini" => self.mic_level.lock().unwrap().gain("Gemini", pcm).min(GEMINI_MIC_GAIN),
+            "gemini" => {
+                let limit = if crate::near::get().online(std::time::Instant::now()) { GEMINI_NEAR_GAIN } else { GEMINI_MIC_GAIN };
+                self.mic_level.lock().unwrap().gain("Gemini", pcm).min(limit)
+            }
             id if boosts_quiet_mic(id) => self.mic_level.lock().unwrap().gain(id, pcm),
             _ => 1.0,
         };
@@ -2447,26 +2552,41 @@ impl Session for Voice {
     fn needs_settled_playback(&self) -> bool {
         self.id == "gemini"
     }
+    fn speech_onset_over_music(&self) {
+        if self.id == "gemini" && self.dialog.is_turn_complete() {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+    }
+    fn maybe_speech(&self) {
+        if self.id == "gemini" {
+            let mut since = self.suspected.lock().unwrap();
+            // Длинная фраза отмечается несколько раз: важно её начало.
+            if since.is_none_or(|at| at.elapsed() >= Duration::from_secs(3)) {
+                *since = Some(std::time::Instant::now());
+            }
+        }
+    }
     fn speech_onset(&self) {
         if self.id != "gemini" {
             return;
         }
+        *self.suspected.lock().unwrap() = None;
         let mut state = self.gemini_audio.lock().unwrap();
         match *state {
             GeminiAudio::Streaming => {
                 *state = GeminiAudio::Discarding;
                 log::info!("gemini: локальное перебивание во время генерации");
             }
+            GeminiAudio::Generated => {
+                *state = GeminiAudio::Stopped;
+                log::info!("gemini: локальное перебивание готового ответа");
+            }
             // Сервер уже закончил, но в плеере остался звук.
             GeminiAudio::Idle if self.dialog.is_turn_complete() => {}
             _ => return,
         }
+        self.barged.store(true, Ordering::SeqCst);
         self.interrupted.store(true, Ordering::SeqCst);
-    }
-    fn speech_onset_over_music(&self) {
-        if self.id == "gemini" && self.dialog.is_turn_complete() {
-            self.interrupted.store(true, Ordering::SeqCst);
-        }
     }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::SeqCst)

@@ -333,13 +333,14 @@ impl MultiMic {
 
     /// Слушать сокет в своём потоке, пока каналы нужны; сокет упал — повтор через 3 с.
     /// Не нужны — сокета нет, и отправитель их даже не готовит.
-    pub fn run(path: PathBuf, wanted: impl Fn() -> bool + Send + 'static) {
+    /// `words`: каналы нужны и детекторам слова, а не только чтобы отличить близкий голос от телевизора.
+    pub fn run(path: PathBuf, wanted: impl Fn() -> bool + Send + 'static, words: impl Fn() -> bool + Send + 'static) {
         thread::Builder::new()
             .name("mic-multi".into())
             .stack_size(128 * 1024)
             .spawn(move || {
                 loop {
-                    if wanted() && let Err(e) = multi().serve(&path, &wanted) {
+                    if wanted() && let Err(e) = multi().serve(&path, &wanted, &words) {
                         log::info!("микрофон (три канала): {e} — повтор через 3 с");
                     }
                     let _ = std::fs::remove_file(&path);
@@ -350,7 +351,7 @@ impl MultiMic {
     }
 
     #[cfg(unix)]
-    fn serve(&self, path: &Path, wanted: &dyn Fn() -> bool) -> std::io::Result<()> {
+    fn serve(&self, path: &Path, wanted: &dyn Fn() -> bool, words: &dyn Fn() -> bool) -> std::io::Result<()> {
         use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -374,14 +375,19 @@ impl MultiMic {
             };
             frames.clear();
             frames.extend(parse_multi(&buf[..n]));
-            if !frames.is_empty() {
+            if frames.is_empty() { continue; }
+            // Без Алисы каналы готовит наш jarvis-vqe, и уровни в них другие.
+            if !crate::vqe_ctl::is_standalone_vqe() {
+                crate::near::get().hear(&frames, Instant::now());
+            }
+            if words() {
                 self.push(&frames, raw_multi_packet(&buf[..n]));
             }
         }
     }
 
     #[cfg(not(unix))]
-    fn serve(&self, _path: &Path, _wanted: &dyn Fn() -> bool) -> std::io::Result<()> {
+    fn serve(&self, _path: &Path, _wanted: &dyn Fn() -> bool, _words: &dyn Fn() -> bool) -> std::io::Result<()> {
         Err(std::io::Error::other("микрофон есть только на колонке"))
     }
 }
@@ -1356,7 +1362,7 @@ mod tests {
         let (flag, at) = (on.clone(), path.clone());
         let listener = std::thread::spawn(move || {
             let mic = MultiMic { fifo: Default::default(), seen: Default::default() };
-            mic.serve(&at, &|| flag.load(Ordering::Relaxed)).map(|()| mic.take(1).is_some())
+            mic.serve(&at, &|| flag.load(Ordering::Relaxed), &|| true).map(|()| mic.take(1).is_some())
         });
         while !path.exists() { std::thread::sleep(std::time::Duration::from_millis(5)); }
         let sock = std::os::unix::net::UnixDatagram::unbound().unwrap();

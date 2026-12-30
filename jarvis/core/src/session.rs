@@ -71,6 +71,8 @@ pub trait Session: Send + Sync {
     fn needs_settled_playback(&self) -> bool {
         false
     }
+    /// Поверх ответа похоже на голос: ответ оборвём, только если фразу расслышит модель.
+    fn maybe_speech(&self) {}
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
     /// Передать звук поверх ответа без дополнительного усиления тихой речи (когда эхо не погашено).
@@ -115,8 +117,13 @@ struct DState {
     /// Итог инструментов («Включил …») — в конце ответа, даже если голос модели ещё дописывается.
     turn_note: String,
     turn_bot_t0: Option<Instant>,
+    /// Ответ кончается вопросом: следующее «ладно» — согласие, а не «хватит».
+    asks: bool,
+    /// Перед текущей репликой человека колонка о чём-то спросила.
+    awaited: bool,
     reply_audio: bool,
     reading_saved_answer: bool,
+    read_at: Option<Instant>,
     local_schedule: bool,
     schedule_calls: Vec<String>,
     turn_complete: bool,
@@ -368,6 +375,7 @@ impl Dialog {
     }
 
     fn next_turn(&self, st: &mut DState) {
+        st.awaited = std::mem::take(&mut st.asks);
         self.finish_turn_locked(st);
         st.turn = self.journal.new_turn(&self.route, &st.model);
         self.journal.update(st.turn, |t| {
@@ -581,7 +589,14 @@ impl Dialog {
     pub fn finish_for_readback(&self) {
         let mut st = self.st.lock().unwrap();
         st.reading_saved_answer = true;
+        st.read_at = Some(Instant::now());
         self.finish_turn_locked(&mut st);
+    }
+
+    /// Команду только что выполнила сама колонка: запоздалый вызов инструмента повторил бы её.
+    pub fn just_answered(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.reading_saved_answer && st.read_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
     }
 
     /// Очередной кусочек текста ответа модели.
@@ -601,6 +616,7 @@ impl Dialog {
             }
         }
         st.turn_bot.push_str(d);
+        st.asks = ends_with_question(&st.turn_bot);
         let a = turn_answer(&st);
         self.journal.update(st.turn, |t| t.answer = a);
     }
@@ -678,6 +694,18 @@ impl Dialog {
         (st.turn, st.turn_bot.clone())
     }
 
+    /// Колонка спросила и ждёт ответа: «ладно» сейчас значит «да».
+    pub fn awaited(&self) -> bool {
+        self.st.lock().unwrap().awaited
+    }
+
+    /// Ответ перебили: вопрос в его конце человек не дослушал.
+    pub fn reply_cut(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.asks = false;
+        st.awaited = false;
+    }
+
     pub fn bot_turn_snapshot(&self) -> (i64, String) {
         let st = self.st.lock().unwrap();
         if st.turn == 0 {
@@ -743,7 +771,10 @@ impl Dialog {
 
     /// Пометить текущую реплику в журнале (быстрая команда, стоп).
     pub fn annotate(&self, route: &str, answer: &str) {
-        let st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap();
+        if !answer.is_empty() {
+            st.asks = ends_with_question(answer);
+        }
         self.journal.update(st.turn, |t| {
             t.route = route.into();
             if !answer.is_empty() {
@@ -877,6 +908,10 @@ pub fn take_mic_caught_up_with(pending: &mut Vec<i16>, limit: usize, quiet_amp: 
 }
 
 /// Текст реплики для журнала: речь модели, затем итог инструментов.
+fn ends_with_question(text: &str) -> bool {
+    text.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '?').ends_with('?')
+}
+
 fn turn_answer(st: &DState) -> String {
     let bot = st.turn_bot.trim();
     let note = st.turn_note.trim();
@@ -1222,6 +1257,37 @@ mod tests {
         d.on_user_final("включи книгу");
         d.close_by_plugin(true, true);
         assert!(d.close_requested());
+    }
+
+    #[test]
+    fn a_late_tool_call_does_not_repeat_the_command() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "m");
+        d.on_user("что у меня сегодня");
+        assert!(!d.just_answered());
+        d.finish_for_readback();
+        assert!(d.just_answered());
+        d.on_user("а завтра?");
+        assert!(!d.just_answered(), "новый вопрос модель выполняет сама");
+    }
+
+    #[test]
+    fn enough_after_a_question_is_an_answer() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "m");
+        d.on_user("расскажи про Байкал");
+        d.on_bot("Это озеро. Рассказать ещё?");
+        d.provider_turn_complete();
+        d.on_user("Ладно.");
+        assert!(d.awaited());
+        d.on_bot("Глубина 1642 метра.");
+        d.provider_turn_complete();
+        d.on_user("Ладно.");
+        assert!(!d.awaited());
+        // вопрос прозвучать не успел: ответ перебили
+        d.on_bot("Вода холодная. Продолжить?");
+        d.provider_turn_complete();
+        d.reply_cut();
+        d.on_user("Ладно.");
+        assert!(!d.awaited());
     }
 
     #[test]

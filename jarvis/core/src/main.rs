@@ -66,6 +66,7 @@ mod gemini;
 mod gemini_agent;
 mod heard;
 mod gemini_pool;
+mod near;
 mod ha_scene;
 mod voice_error;
 #[cfg(feature = "lua")]
@@ -708,9 +709,12 @@ async fn run(f: Flags, store: settings::Store) {
         mic.set_muted(muted);
         mic.clone().run();
         let st = store.clone();
-        // Без Алисы три канала нужны всегда, рядом с ней — по желанию: это лишняя работа процессору.
+        // Без Алисы три канала нужны всегда, рядом с ней слову — по желанию: это лишняя работа процессору.
+        // А Gemini по ним отличает близкий голос от телевизора.
+        let words = move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels();
+        let (st, needed) = (store.clone(), words.clone());
         audio::MultiMic::run(f.mic.with_file_name("multi.sock"),
-            move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels());
+            move || needed() || st.with(|s| s.profiles.iter().any(|p| p.engine == "gemini")), words);
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
