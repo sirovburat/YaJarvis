@@ -3873,7 +3873,7 @@ impl Engine {
         if spotted.as_ref().is_some_and(|(p, at)| p == phrase && at.elapsed() < Duration::from_millis(1200)) {
             return true;
         }
-        if spot_stop_accepted(phrase, conf, ear, talking || ringing, ringing || self.answering(), self.music_playing()) {
+        if spot_stop_accepted(phrase, conf, ear, talking || ringing, ringing || self.answering() || near_voice(), self.music_playing()) {
             *spotted = Some((phrase.into(), Instant::now()));
         }
         false
@@ -3888,7 +3888,7 @@ impl Engine {
         }
         let live = self.st.lock().unwrap().live.clone();
         if live.is_some_and(|live| says_stop(&live.dialog().spoken().1))
-            || !spot_stop_accepted(phrase, conf, ear, true, ringing || self.answering(), false)
+            || !spot_stop_accepted(phrase, conf, ear, true, ringing || self.answering() || near_voice(), false)
             || self.spot_twice(phrase, conf, ear)
         {
             return;
@@ -3927,7 +3927,7 @@ impl Engine {
             live.is_some_and(|live| !live.dialog().followups_blocked() && says_stop(&live.dialog().spoken().1))
         };
         // Вне разговора голос колонки — это озвучка: напоминание, объявление, сводка.
-        let answering = timer_ringing || self.answering() || (!talking && active_talk);
+        let answering = timer_ringing || self.answering() || (!talking && active_talk) || near_voice();
         if maybe_echo || !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, answering, music_playing) {
             if let Some(c) = conf {
                 log::info!(
@@ -9025,6 +9025,12 @@ fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, a
         _ => return true,
     };
     c >= min
+}
+
+/// Только что рядом говорил человек. Слабое «стоп» тогда не из случайного шума: живой пропуск 0,30, пока
+/// Джарвис ещё думал над ответом.
+fn near_voice() -> bool {
+    crate::near::get().name(Instant::now()) == Some(true)
 }
 
 /// В самом ответе есть «стоп»: тихое «стоп» в микрофоне может оказаться его эхом.
