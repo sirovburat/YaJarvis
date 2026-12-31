@@ -1151,6 +1151,9 @@ const NEAR_TV_WAKE_SENSITIVITY: i64 = 10;
 /// Имя, сказанное рядом и громко, пока играет телевизор. Живые пропуски 30.12: 0,40 и 0,68. На записях
 /// всё, кроме имени, даёт не больше 0,32.
 const LOUD_NAME_PROB: f32 = 0.38;
+/// Ниже этого имя при телевизоре могло и послышаться в чужом разговоре: вечером 30.12 колонка включалась
+/// так при 0,40–0,61, и настоящие имена набирали столько же. Ответ ждёт, пока имя не найдётся в расшифровке.
+const WEAK_NAME_PROB: f32 = 0.7;
 
 /// Близкому голосу верим с меньшей уверенностью, в том числе поверх ответа.
 fn near_tuning(tuning: Option<jarvis_dsp::WakeTuning>, usual: i64, close: Option<bool>, at_least: i64) -> Option<jarvis_dsp::WakeTuning> {
@@ -2948,6 +2951,15 @@ impl Engine {
                             far_best = 0.0;
                         }
                     }
+                    // Пониженный порог — для того, кто говорит с колонкой, а не через всю комнату друг с другом.
+                    if tv_now && !hushed && close != Some(false) && hit.as_ref().is_some_and(|h| h.prob < WEAK_NAME_PROB) {
+                        let near = crate::near::get();
+                        let (beside, levels) = (near.beside(Instant::now()), near.describe_name());
+                        drop(near);
+                        if !beside && let Some(h) = hit.take() {
+                            log::info!("Джарвис: похоже на имя, но говорят не рядом, молчу (уверенность {:.2}; {levels})", h.prob);
+                        }
+                    }
                     // Шёпот в BNR пропадает так же, как телевизор: далёким его не считаем.
                     if close == Some(false) && !hushed && let Some(h) = hit.take() {
                         log::info!("Джарвис: имя прозвучало из телевизора, молчу (уверенность {:.2}; {})", h.prob, crate::near::get().describe_name());
@@ -4446,7 +4458,14 @@ impl Engine {
             self.leds.set_doa(deg);
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
-        let unsure = source == "слово" && prob < 0.9 && self.store.with(|s| s.wake_check);
+        let weak = source == "слово" && prob < WEAK_NAME_PROB && {
+            let near = crate::near::get();
+            near.online(Instant::now()) && near.tv()
+        };
+        let unsure = weak || source == "слово" && prob < 0.9 && self.store.with(|s| s.wake_check);
+        if weak {
+            log::info!("Джарвис: имя слышно слабо, отвечу, если оно есть в расшифровке");
+        }
         // Музыка из колонки звучит без пауз и сошла бы за речь.
         if by_word && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
             self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);

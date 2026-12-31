@@ -388,9 +388,15 @@ impl Near {
         }
     }
 
+    /// Рядом говорят прямо с колонкой. 30.12 у настоящих включений при телевизоре BNR был тише не больше чем
+    /// на 7 дБ, а чужие разговоры в комнате включали колонку в основном при −8.
+    pub(crate) fn beside(&self, now: Instant) -> bool {
+        self.name(now) == Some(true) && self.loudest().is_some_and(|(v, b)| b - v >= -7.5)
+    }
+
     /// Имя прозвучало рядом и громко. Телевизор сбивает уверенность детектора и у такого голоса.
     pub(crate) fn loud_name(&self, now: Instant) -> bool {
-        self.name(now) == Some(true) && self.loudest().is_some_and(|(v, b)| v >= if b - v >= CLEAR { LOUD - 4.0 } else { LOUD })
+        self.beside(now) && self.loudest().is_some_and(|(v, b)| v >= if b - v >= CLEAR { LOUD - 4.0 } else { LOUD })
     }
 
     /// Для журнала: что было слышно за последние 30 с, пока громче тишины. Только уровни.
@@ -607,6 +613,16 @@ pub(crate) mod tests {
         feed(&mut near, &mut now, 2_000, -66.0, -69.0);
         assert!(near.name(now) == Some(true) && !near.loud_name(now), "рядом, но тихо");
         assert!(near.around().contains("громкого"));
+    }
+
+    #[test]
+    fn talk_across_the_room_is_not_beside() {
+        for (ratio, beside) in [(-5.0, true), (-7.0, true), (-8.0, false), (-12.0, false)] {
+            let (mut near, mut now) = (Near::default(), Instant::now());
+            feed(&mut near, &mut now, 20_000, -66.0, -80.0);
+            feed(&mut near, &mut now, 700, -55.0, -55.0 + ratio);
+            assert_eq!((near.beside(now), near.loud_name(now)), (beside, beside), "{ratio}");
+        }
     }
 
     #[test]
